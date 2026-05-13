@@ -1,4 +1,4 @@
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, make_response
 from pymongo import MongoClient
 from bson.objectid import ObjectId
 import json
@@ -8,6 +8,8 @@ import smtplib
 from email.mime.text import MIMEText
 import random
 from datetime import datetime, timedelta
+import csv
+from io import StringIO
 
 app = Flask(__name__)
 app.secret_key = os.urandom(24)
@@ -16,8 +18,9 @@ app.secret_key = os.urandom(24)
 client = MongoClient('mongodb://localhost:27017/')
 db = client['alcohol_regulation']
 users_collection = db['users']
-shop_owners_collection = db['shop_owners']  # Collection for shop owners
-admin_collection = db['admin_details']  # Collection for admin users
+shop_owners_collection = db['shop_owners']
+admin_collection = db['admin_details']
+purchases_collection = db['purchases']
 
 # Email configuration
 SMTP_SERVER = "smtp.gmail.com"
@@ -25,7 +28,9 @@ SMTP_PORT = 587
 EMAIL_ADDRESS = "pvsk435@gmail.com"
 EMAIL_PASSWORD = "vrjqkmcejzhmyxrn"
 
-# Initialize database with sample data if empty
+# Conversion factor: 1 bottle = 0.2 liters
+BOTTLE_TO_LITER = 0.2
+
 def init_db():
     if users_collection.count_documents({}) == 0:
         sample_users = [
@@ -57,6 +62,7 @@ def init_db():
                 'phoneNumber': '258702547109',
                 'age': '65',
                 'state': 'Tamil Nadu',
+                'district': 'Chennai',
                 'photo': 'https://a.espncdn.com/combiner/i?img=/i/headshots/soccer/players/full/285629.png&w=350&h=254',
                 'consumption': {
                     'jan': {'w1': '0', 'w2': '0', 'w3': '0', 'w4': '0'},
@@ -77,6 +83,7 @@ def init_db():
                 'phoneNumber': '782277774451',
                 'age': '30',
                 'state': 'Tamil Nadu',
+                'district': 'Madurai',
                 'photo': 'https://media.istockphoto.com/id/1392990621/photo/smart-handsome-positive-indian-or-arabian-guy-with-glasses-in-casual-wear-student-or.jpg?s=2048x2048&w=is&k=20&c=FYklnJ34SEXccfiXVE0RYv22ie1HhcCePUTv7T0PCS8=',
                 'consumption': {
                     'jan': {'w1': '0', 'w2': '0', 'w3': '0', 'w4': '0'},
@@ -97,6 +104,7 @@ def init_db():
                 'phoneNumber': '985728301830',
                 'age': '62',
                 'state': 'Tamil Nadu',
+                'district': 'Madurai',
                 'photo': 'https://www.travelvisapro.com/wp-content/uploads/2023/05/Facial-Hair-in-Passport-Photo.jpg',
                 'consumption': {
                     'jan': {'w1': '0', 'w2': '0', 'w3': '0', 'w4': '0'},
@@ -117,6 +125,7 @@ def init_db():
                 'phoneNumber': '987654321234',
                 'age': '23',
                 'state': 'Tamil Nadu',
+                'district': 'Coimbatore',
                 'photo': 'https://i.shgcdn.com/8fec0c30-2420-4a45-9ceb-042a337e16d7/-/format/auto/-/preview/3000x3000/-/quality/lighter/',
                 'consumption': {
                     'jan': {'w1': '0', 'w2': '0', 'w3': '0', 'w4': '0'},
@@ -137,6 +146,7 @@ def init_db():
                 'phoneNumber': '987865342457',
                 'age': '20',
                 'state': 'Tamil Nadu',
+                'district': 'Coimbatore',
                 'photo': 'https://png.pngtree.com/png-vector/20230928/ourmid/pngtree-young-indian-man-png-image_10149659.png',
                 'consumption': {
                     'jan': {'w1': '0', 'w2': '0', 'w3': '0', 'w4': '0'},
@@ -157,6 +167,7 @@ def init_db():
                 'phoneNumber': '345654345678',
                 'age': '27',
                 'state': 'Tamil Nadu',
+                'district': 'Chennai',
                 'photo': 'https://i.pinimg.com/474x/84/fb/3b/84fb3b82c7de88656e6ea770bec71b3e.jpg',
                 'consumption': {
                     'jan': {'w1': '0', 'w2': '0', 'w3': '0', 'w4': '0'},
@@ -177,6 +188,7 @@ def init_db():
                 'phoneNumber': '345610986327',
                 'age': '16',
                 'state': 'Tamil Nadu',
+                'district': 'Chennai',
                 'photo': 'https://media.istockphoto.com/id/1336063208/photo/single-portrait-of-smiling-confident-male-student-teenager-looking-at-camera-in-library.jpg?s=612x612&w=0&k=20&c=w9SCRRCFa-Li82fmZotJzHdGGWXBVN7FgfBCD5NK7ic=',
                 'consumption': {
                     'jan': {'w1': '0', 'w2': '0', 'w3': '0', 'w4': '0'},
@@ -190,7 +202,6 @@ def init_db():
                     'sep': {'w1': '0', 'w2': '0', 'w3': '0', 'w4': '0'}
                 }
             }
-            # ... (other users remain the same)
         ]
         users_collection.insert_many(sample_users)
         print("Sample data inserted into MongoDB")
@@ -263,6 +274,9 @@ def init_db():
                 "password": "admin123",
                 "name": "TASMAC Admin",
                 "district_access": ["Chennai", "Madurai", "Coimbatore"],
+                "email_notifications": True,
+                "default_district": "All Districts",
+                "refresh_interval": 5,
                 "created_at": datetime.now()
             },
             {
@@ -271,6 +285,9 @@ def init_db():
                 "password": "chennai123",
                 "name": "Chennai District Admin",
                 "district_access": ["Chennai"],
+                "email_notifications": True,
+                "default_district": "Chennai",
+                "refresh_interval": 5,
                 "created_at": datetime.now()
             }
         ]
@@ -293,21 +310,16 @@ def admin_dashboard():
     if not admin:
         return redirect('/admin')
     
-    # Get all shop owners based on admin's district access
     districts = admin.get('district_access', [])
     shop_owners = list(shop_owners_collection.find({'district': {'$in': districts}}))
-    
-    # Get all users from those districts
     users = list(users_collection.find({'district': {'$in': districts}}))
     
-    # Calculate total sales and other stats
     total_sales = 0
     for user in users:
         for month, weeks in user['consumption'].items():
             for week, bottles in weeks.items():
                 total_sales += int(bottles) if bottles.isdigit() else 0
     
-    # Count shops by district
     shops_by_district = {}
     for district in districts:
         shops_by_district[district] = shop_owners_collection.count_documents({'district': district})
@@ -360,20 +372,16 @@ def admin_send_otp():
         if not email:
             return jsonify({'success': False, 'message': 'Email is required'})
         
-        # Check if email exists in admin collection
         admin = admin_collection.find_one({'email': email})
         if not admin:
             return jsonify({'success': False, 'message': 'Email not registered. Please contact administrator.'})
         
-        # Generate OTP
         otp = str(random.randint(100000, 999999))
         
-        # Store OTP in session with expiration
         session['admin_otp'] = otp
         session['admin_otp_email'] = email
         session['admin_otp_expiry'] = (datetime.now() + timedelta(minutes=10)).isoformat()
         
-        # Create professional HTML email template
         html_content = f"""
         <!DOCTYPE html>
         <html lang="en">
@@ -718,7 +726,6 @@ def admin_send_otp():
         </html>
         """
         
-        # Send OTP via email
         try:
             msg = MIMEText(html_content, 'html')
             msg['Subject'] = '🔐 TASMAC Admin Password Reset - Verification Code'
@@ -803,7 +810,6 @@ def admin_update_password():
     if password != confirm_password:
         return jsonify({'success': False, 'message': 'Passwords do not match'})
 
-    # Update password in database
     try:
         result = admin_collection.update_one(
             {'email': email},
@@ -813,7 +819,6 @@ def admin_update_password():
         if result.modified_count == 0:
             return jsonify({'success': False, 'message': 'Failed to update password'})
         
-        # Clear session
         session.pop('admin_otp', None)
         session.pop('admin_otp_email', None)
         session.pop('admin_otp_expiry', None)
@@ -860,9 +865,351 @@ def get_sales_data():
     
     return jsonify(monthly_sales)
 
-# ... (rest of your existing routes remain the same)
+# API endpoints for dashboard refresh
+@app.route('/api/admin/users/count')
+def get_users_count():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    districts = session.get('admin_districts', [])
+    count = users_collection.count_documents({'district': {'$in': districts}})
+    return jsonify({'count': count})
 
-# Forgot Password Routes (for shop owners - existing)
+@app.route('/api/admin/shops/count')
+def get_shops_count():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    districts = session.get('admin_districts', [])
+    count = shop_owners_collection.count_documents({'district': {'$in': districts}})
+    return jsonify({'count': count})
+
+@app.route('/api/admin/sales/today')
+def get_today_sales():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    today_end = datetime.now()
+    districts = session.get('admin_districts', [])
+
+    pipeline = [
+        {'$match': {'timestamp': {'$gte': today_start, '$lte': today_end}}},
+        {'$lookup': {
+            'from': 'shop_owners',
+            'localField': 'shop_id',
+            'foreignField': 'license_number',
+            'as': 'shop'
+        }},
+        {'$unwind': '$shop'},
+        {'$match': {'shop.district': {'$in': districts}}},
+        {'$group': {'_id': None, 'total_bottles': {'$sum': '$bottles'}}}
+    ]
+
+    result = list(purchases_collection.aggregate(pipeline))
+    total_bottles = result[0]['total_bottles'] if result else 0
+    total_liters = total_bottles * BOTTLE_TO_LITER
+    return jsonify({'liters': round(total_liters, 1)})
+
+@app.route('/api/admin/sales/month')
+def get_month_sales():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    districts = session.get('admin_districts', [])
+    users = list(users_collection.find({'district': {'$in': districts}}))
+    total = 0
+    for user in users:
+        for month, weeks in user['consumption'].items():
+            for week, bottles in weeks.items():
+                total += int(bottles) if bottles.isdigit() else 0
+    return jsonify({'liters': total * BOTTLE_TO_LITER})
+
+@app.route('/api/admin/districts')
+def get_districts():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    districts = session.get('admin_districts', [])
+    return jsonify({'districts': districts, 'count': len(districts)})
+
+@app.route('/api/admin/shops/by-district')
+def get_shops_by_district():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    districts = session.get('admin_districts', [])
+    result = {}
+    for d in districts:
+        result[d] = shop_owners_collection.count_documents({'district': d})
+    return jsonify(result)
+
+# ---------- Admin Settings Endpoints ----------
+@app.route('/api/admin/settings', methods=['GET', 'POST'])
+def admin_settings():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    admin_email = session.get('admin_email')
+    admin = admin_collection.find_one({'email': admin_email})
+    if not admin:
+        return jsonify({'error': 'Admin not found'}), 404
+
+    if request.method == 'GET':
+        settings = {
+            'email_notifications': admin.get('email_notifications', True),
+            'default_district': admin.get('default_district', 'All Districts'),
+            'refresh_interval': admin.get('refresh_interval', 5)
+        }
+        return jsonify(settings)
+
+    elif request.method == 'POST':
+        data = request.json
+        update_fields = {}
+        if 'email_notifications' in data:
+            update_fields['email_notifications'] = bool(data['email_notifications'])
+        if 'default_district' in data:
+            update_fields['default_district'] = data['default_district']
+        if 'refresh_interval' in data:
+            update_fields['refresh_interval'] = int(data['refresh_interval'])
+
+        if update_fields:
+            admin_collection.update_one(
+                {'email': admin_email},
+                {'$set': update_fields}
+            )
+            return jsonify({'success': True, 'message': 'Settings updated'})
+        return jsonify({'success': False, 'message': 'No fields to update'}), 400
+
+
+@app.route('/api/admin/change-password', methods=['POST'])
+def admin_change_password():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    data = request.json
+    current_password = data.get('current_password')
+    new_password = data.get('new_password')
+    confirm_password = data.get('confirm_password')
+
+    if not current_password or not new_password or not confirm_password:
+        return jsonify({'success': False, 'message': 'All fields required'}), 400
+
+    if new_password != confirm_password:
+        return jsonify({'success': False, 'message': 'New passwords do not match'}), 400
+
+    admin_email = session.get('admin_email')
+    admin = admin_collection.find_one({'email': admin_email})
+
+    if not admin or admin.get('password') != current_password:
+        return jsonify({'success': False, 'message': 'Current password is incorrect'}), 401
+
+    admin_collection.update_one(
+        {'email': admin_email},
+        {'$set': {'password': new_password}}
+    )
+    return jsonify({'success': True, 'message': 'Password changed successfully'})
+
+
+@app.route('/api/admin/export')
+def export_data():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    districts = session.get('admin_districts', [])
+
+    pipeline = [
+        {'$lookup': {
+            'from': 'shop_owners',
+            'localField': 'shop_id',
+            'foreignField': 'license_number',
+            'as': 'shop'
+        }},
+        {'$unwind': '$shop'},
+        {'$match': {'shop.district': {'$in': districts}}},
+        {'$project': {
+            'user_id': 1,
+            'shop_id': 1,
+            'bottles': 1,
+            'timestamp': 1,
+            'month': 1,
+            'week': 1,
+            'district': '$shop.district'
+        }},
+        {'$sort': {'timestamp': -1}}
+    ]
+    purchases = list(purchases_collection.aggregate(pipeline))
+
+    si = StringIO()
+    cw = csv.writer(si)
+    cw.writerow(['User ID', 'Shop ID', 'District', 'Bottles', 'Month', 'Week', 'Timestamp'])
+    for p in purchases:
+        cw.writerow([
+            p['user_id'],
+            p['shop_id'],
+            p['district'],
+            p['bottles'],
+            p['month'],
+            p['week'],
+            p['timestamp'].strftime('%Y-%m-%d %H:%M:%S')
+        ])
+
+    output = make_response(si.getvalue())
+    output.headers["Content-Disposition"] = "attachment; filename=sales_export.csv"
+    output.headers["Content-type"] = "text/csv"
+    return output
+
+# ---------- Report Generation Endpoints ----------
+def get_district_filtered_purchases():
+    """Return purchases with shop district info, filtered by admin's districts."""
+    districts = session.get('admin_districts', [])
+    pipeline = [
+        {'$lookup': {
+            'from': 'shop_owners',
+            'localField': 'shop_id',
+            'foreignField': 'license_number',
+            'as': 'shop'
+        }},
+        {'$unwind': '$shop'},
+        {'$match': {'shop.district': {'$in': districts}}},
+        {'$project': {
+            'user_id': 1,
+            'shop_id': 1,
+            'shop_name': '$shop.shop_name',
+            'district': '$shop.district',
+            'bottles': 1,
+            'timestamp': 1,
+            'month': 1,
+            'week': 1
+        }},
+        {'$sort': {'timestamp': -1}}
+    ]
+    return list(purchases_collection.aggregate(pipeline))
+
+@app.route('/api/admin/report/monthly-sales')
+def report_monthly_sales():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    purchases = get_district_filtered_purchases()
+    si = StringIO()
+    cw = csv.writer(si)
+    cw.writerow(['User ID', 'Shop ID', 'Shop Name', 'District', 'Bottles', 'Liters', 'Month', 'Week', 'Timestamp'])
+    for p in purchases:
+        cw.writerow([
+            p['user_id'],
+            p['shop_id'],
+            p['shop_name'],
+            p['district'],
+            p['bottles'],
+            round(p['bottles'] * BOTTLE_TO_LITER, 2),
+            p['month'],
+            p['week'],
+            p['timestamp'].strftime('%Y-%m-%d %H:%M:%S')
+        ])
+    output = make_response(si.getvalue())
+    output.headers["Content-Disposition"] = "attachment; filename=monthly_sales.csv"
+    output.headers["Content-type"] = "text/csv"
+    return output
+
+@app.route('/api/admin/report/user-consumption')
+def report_user_consumption():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    districts = session.get('admin_districts', [])
+    users = list(users_collection.find({'district': {'$in': districts}}))
+    si = StringIO()
+    cw = csv.writer(si)
+    cw.writerow(['User ID', 'Name', 'Age', 'District', 'Month', 'Week', 'Bottles', 'Liters'])
+    for user in users:
+        for month, weeks in user['consumption'].items():
+            for week, bottles in weeks.items():
+                if bottles != '0':
+                    cw.writerow([
+                        user['id'],
+                        user['name'],
+                        user['age'],
+                        user['district'],
+                        month,
+                        week,
+                        bottles,
+                        int(bottles) * BOTTLE_TO_LITER
+                    ])
+    output = make_response(si.getvalue())
+    output.headers["Content-Disposition"] = "attachment; filename=user_consumption.csv"
+    output.headers["Content-type"] = "text/csv"
+    return output
+
+@app.route('/api/admin/report/compliance')
+def report_compliance():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    districts = session.get('admin_districts', [])
+    users = list(users_collection.find({'district': {'$in': districts}}))
+    si = StringIO()
+    cw = csv.writer(si)
+    cw.writerow(['User ID', 'Name', 'Age', 'District', 'Month', 'Week', 'Bottles', 'Status'])
+    for user in users:
+        for month, weeks in user['consumption'].items():
+            monthly_total = sum(int(weeks[w]) for w in ['w1','w2','w3','w4'])
+            for week, bottles in weeks.items():
+                if bottles != '0':
+                    status = []
+                    if monthly_total > 12:
+                        status.append('Monthly limit exceeded')
+                    if int(bottles) > 3:
+                        status.append('Weekly limit exceeded')
+                    cw.writerow([
+                        user['id'],
+                        user['name'],
+                        user['age'],
+                        user['district'],
+                        month,
+                        week,
+                        bottles,
+                        '; '.join(status) if status else 'OK'
+                    ])
+    output = make_response(si.getvalue())
+    output.headers["Content-Disposition"] = "attachment; filename=compliance_report.csv"
+    output.headers["Content-type"] = "text/csv"
+    return output
+
+@app.route('/api/admin/report/shop-performance')
+def report_shop_performance():
+    if not session.get('admin_logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    purchases = get_district_filtered_purchases()
+    shop_totals = {}
+    for p in purchases:
+        shop_id = p['shop_id']
+        if shop_id not in shop_totals:
+            shop_totals[shop_id] = {
+                'shop_name': p['shop_name'],
+                'district': p['district'],
+                'total_bottles': 0,
+                'total_liters': 0,
+                'purchase_count': 0
+            }
+        shop_totals[shop_id]['total_bottles'] += p['bottles']
+        shop_totals[shop_id]['total_liters'] += p['bottles'] * BOTTLE_TO_LITER
+        shop_totals[shop_id]['purchase_count'] += 1
+
+    si = StringIO()
+    cw = csv.writer(si)
+    cw.writerow(['Shop ID', 'Shop Name', 'District', 'Total Bottles', 'Total Liters', 'Number of Purchases'])
+    for shop_id, data in shop_totals.items():
+        cw.writerow([
+            shop_id,
+            data['shop_name'],
+            data['district'],
+            data['total_bottles'],
+            round(data['total_liters'], 2),
+            data['purchase_count']
+        ])
+    output = make_response(si.getvalue())
+    output.headers["Content-Disposition"] = "attachment; filename=shop_performance.csv"
+    output.headers["Content-type"] = "text/csv"
+    return output
+
+# Forgot Password Routes (for shop owners)
 @app.route('/forgot-password')
 def forgot_password():
     return render_template('forgot-password.html')
@@ -878,20 +1225,16 @@ def send_otp():
         if not email:
             return jsonify({'success': False, 'message': 'Email is required'})
         
-        # Check if email exists in shop owners
         user = shop_owners_collection.find_one({'email': email})
         if not user:
             return jsonify({'success': False, 'message': 'Email not registered. Please contact administrator.'})
         
-        # Generate OTP
         otp = str(random.randint(100000, 999999))
         
-        # Store OTP in session with expiration
         session['otp'] = otp
         session['otp_email'] = email
         session['otp_expiry'] = (datetime.now() + timedelta(minutes=10)).isoformat()
         
-        # Create professional HTML email template for shop owners
         html_content = f"""
         <!DOCTYPE html>
         <html lang="en">
@@ -1236,7 +1579,6 @@ def send_otp():
         </html>
         """
         
-        # Send OTP via email
         try:
             msg = MIMEText(html_content, 'html')
             msg['Subject'] = '🔐 TASMAC Password Reset - Verification Code'
@@ -1321,7 +1663,6 @@ def update_password():
     if password != confirm_password:
         return jsonify({'success': False, 'message': 'Passwords do not match'})
 
-    # Update password in database
     try:
         result = shop_owners_collection.update_one(
             {'email': email},
@@ -1331,7 +1672,6 @@ def update_password():
         if result.modified_count == 0:
             return jsonify({'success': False, 'message': 'Failed to update password'})
         
-        # Clear session
         session.pop('otp', None)
         session.pop('otp_email', None)
         session.pop('otp_expiry', None)
@@ -1343,7 +1683,7 @@ def update_password():
         print(f"Error updating password: {str(e)}")
         return jsonify({'success': False, 'message': f'Failed to update password: {str(e)}'})
 
-# API Routes
+# API Routes for users
 @app.route('/api/user/<user_id>')
 def get_user(user_id):
     user = users_collection.find_one({'id': user_id})
@@ -1354,7 +1694,6 @@ def get_user(user_id):
 
 @app.route('/api/user-by-license/<license_number>')
 def get_user_by_license(license_number):
-    # First check shop owners, then regular users
     user = shop_owners_collection.find_one({'license_number': license_number})
     if not user:
         user = users_collection.find_one({'license_number': license_number})
@@ -1370,6 +1709,7 @@ def update_consumption(user_id):
     month = data.get('month')
     week = data.get('week')
     value = int(data.get('value', 0))
+    shop_id = data.get('shop_id')
 
     user = users_collection.find_one({'id': user_id})
     if not user:
@@ -1393,6 +1733,17 @@ def update_consumption(user_id):
     update_query = {f'consumption.{month}.{week}': str(new_value)}
 
     users_collection.update_one({'id': user_id}, {'$set': update_query})
+
+    # Record the purchase
+    purchase = {
+        'user_id': user_id,
+        'shop_id': shop_id,
+        'bottles': value,
+        'month': month,
+        'week': week,
+        'timestamp': datetime.now()
+    }
+    purchases_collection.insert_one(purchase)
 
     updated_user = users_collection.find_one({'id': user_id})
     updated_user['_id'] = str(updated_user['_id'])
@@ -1418,8 +1769,3 @@ def index():
 if __name__ == '__main__':
     init_db()
     app.run(debug=True, port=5000)
-    
-if __name__ == '__main__':
-    init_db()
-    # Disable reloader to prevent socket errors
-    app.run(debug=True, port=5001, use_reloader=False)    
